@@ -57,59 +57,69 @@ class _LLMResult:
 
 
 class AzureAIFoundryLLM:
-    """Drop-in replacement for MiBuddy's LLM wrapper.
+    """VERBATIM port of MiBuddy-Backend/backend/utils/model.py::AzureAIFoundryLLM.
 
-    Uses agentcore's existing MicroserviceChatModel under the hood so we
-    don't need a second Azure OpenAI client. Exposes just `.complete(prompt).text`
-    since that's the only method outlook_agent.py calls.
+    Same client construction (`openai.AzureOpenAI`), same message format
+    (`azure.ai.inference.models.SystemMessage` / `UserMessage`), same
+    `.complete(prompt)` returning an object with `.text`. NO `temperature`
+    is passed — some Azure OpenAI deployments (e.g., gpt-5.1-chat) reject
+    any value other than the default, so MiBuddy doesn't send it.
+
+    Agentcore-specific tweak: instead of reading credentials from
+    MiBuddy's `environ.py`, we pull them from agentcore's settings so the
+    same `.env` the IntentClassifier already uses works here too.
     """
 
-    def __init__(self, _model_name: str = "gpt-5.2") -> None:
-        # Model name is ignored — we always use the backend's intent-classifier
-        # / smart-router model (same LLM MiBuddy uses for its agent flows).
-        self._chat = None
+    # default system message kept generic; outlook_agent.py overrides
+    # behaviour via its prompts so the system message can stay minimal.
+    _DEFAULT_SYSTEM = "You are a helpful assistant."
 
-    def _get_chat(self):
-        """Build the Azure chat client exactly the same way
-        `IntentClassifier._get_model` does — same settings, same class.
-        This guarantees the outlook_agent uses the same LLM configuration
-        already working in production for intent classification.
-        """
-        if self._chat is not None:
-            return self._chat
+    def __init__(
+        self, model_name: str = "gpt-5.2", system_message: str | None = None,
+    ) -> None:
         from agentcore.services.deps import get_settings_service
-        from langchain_openai import AzureChatOpenAI
-
         settings = get_settings_service().settings
-        model_name = settings.intent_classifier_model_name
+
+        # MiBuddy resolves short names via model_map; agentcore just uses
+        # the settings-configured deployment name directly (same value
+        # IntentClassifier uses).
+        self.model_name = (
+            settings.intent_classifier_model_name or model_name
+        )
+        self.system_message = system_message or self._DEFAULT_SYSTEM
+
         endpoint = settings.mibuddy_endpoint
         api_key = settings.mibuddy_api_key
         api_version = settings.mibuddy_api_version
 
-        if not model_name:
-            raise ValueError("Set INTENT_CLASSIFIER_MODEL_NAME in .env")
         if not endpoint or not api_key:
             raise ValueError("Set MIBUDDY_ENDPOINT and MIBUDDY_API_KEY in .env")
 
-        self._chat = AzureChatOpenAI(
-            azure_endpoint=endpoint,
-            azure_deployment=model_name,
+        from openai import AzureOpenAI
+        self.client = AzureOpenAI(
             api_version=api_version,
+            azure_endpoint=endpoint,
             api_key=api_key,
-            temperature=0.0,
-            max_tokens=1500,  # enough for reply/compose drafts
+            timeout=30.0,
         )
-        return self._chat
 
     def complete(self, prompt: str) -> _LLMResult:
-        """Synchronous completion — MiBuddy's contract."""
-        from langchain_core.messages import HumanMessage
+        """Matches MiBuddy's contract:
+        - takes a plain prompt string
+        - returns an object with `.text` attribute
+        - no temperature parameter sent to the API
+        """
         try:
-            chat = self._get_chat()
-            # MicroserviceChatModel is a langchain chat model — use .invoke
-            response = chat.invoke([HumanMessage(content=prompt)])
-            text = getattr(response, "content", None) or str(response)
-            return _LLMResult(str(text).strip())
+            from azure.ai.inference.models import SystemMessage, UserMessage
+            messages = [
+                SystemMessage(content=self.system_message),
+                UserMessage(content=prompt),
+            ]
+            response = self.client.chat.completions.create(
+                messages=messages,
+                model=self.model_name,
+            )
+            return _LLMResult(response.choices[0].message.content or "")
         except Exception as e:
             logger.error(f"[AzureAIFoundryLLM] complete failed: {e}", exc_info=True)
             return _LLMResult("")
