@@ -70,26 +70,34 @@ class AzureAIFoundryLLM:
         self._chat = None
 
     def _get_chat(self):
+        """Build the Azure chat client exactly the same way
+        `IntentClassifier._get_model` does — same settings, same class.
+        This guarantees the outlook_agent uses the same LLM configuration
+        already working in production for intent classification.
+        """
         if self._chat is not None:
             return self._chat
-        from langchain_core.messages import HumanMessage  # noqa: F401
         from agentcore.services.deps import get_settings_service
-        from agentcore.services.model_service_client import MicroserviceChatModel
+        from langchain_openai import AzureChatOpenAI
+
         settings = get_settings_service().settings
-        model_name = (
-            settings.smart_router_model_name
-            or settings.intent_classifier_model_name
-            or "gpt-5.1"
-        )
-        api_key = settings.ltm_embedding_api_key
-        endpoint = settings.ltm_azure_openai_endpoint
-        api_version = settings.ltm_azure_openai_api_version
-        self._chat = MicroserviceChatModel(
-            model=model_name,
-            api_key=api_key,
-            base_url=endpoint,
+        model_name = settings.intent_classifier_model_name
+        endpoint = settings.mibuddy_endpoint
+        api_key = settings.mibuddy_api_key
+        api_version = settings.mibuddy_api_version
+
+        if not model_name:
+            raise ValueError("Set INTENT_CLASSIFIER_MODEL_NAME in .env")
+        if not endpoint or not api_key:
+            raise ValueError("Set MIBUDDY_ENDPOINT and MIBUDDY_API_KEY in .env")
+
+        self._chat = AzureChatOpenAI(
+            azure_endpoint=endpoint,
+            azure_deployment=model_name,
             api_version=api_version,
+            api_key=api_key,
             temperature=0.0,
+            max_tokens=1500,  # enough for reply/compose drafts
         )
         return self._chat
 
